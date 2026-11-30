@@ -27,6 +27,11 @@ RETRYABLE_STATUS = {0, 4}
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_RETRY_DELAY = 8
 
+# getDormitory 不再下发坐标时, 按签到地点关键字兜底常用校区中心坐标 (GCJ-02)
+_FALLBACK_CAMPUS_COORDINATES: tuple[tuple[str, dict[str, float]], ...] = (
+    ("荣昌校区", {"latitude": 29.395969, "longitude": 105.578956}),
+)
+
 
 def _now_beijing() -> datetime:
     return datetime.now(BEIJING_TZ)
@@ -133,10 +138,36 @@ def _column_text(item: dict) -> str | None:
     return None
 
 
+def _env_coordinates() -> dict[str, float] | None:
+    """从环境变量读取兜底经纬度."""
+    lat_raw = os.getenv("SWU_LATITUDE") or os.getenv("SWUDK_LATITUDE")
+    lon_raw = os.getenv("SWU_LONGITUDE") or os.getenv("SWUDK_LONGITUDE")
+    latitude = _as_coordinate(lat_raw)
+    longitude = _as_coordinate(lon_raw)
+    if latitude is None or longitude is None:
+        return None
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        return None
+    return {"latitude": latitude, "longitude": longitude}
+
+
+def _fallback_coordinates(building: str | None) -> dict[str, float] | None:
+    """接口未返回经纬度时, 优先读取环境变量, 其次按签到地点匹配已知校区坐标."""
+    env_location = _env_coordinates()
+    if env_location is not None:
+        return env_location
+    if not building:
+        return None
+    for keyword, coords in _FALLBACK_CAMPUS_COORDINATES:
+        if keyword in building:
+            return dict(coords)
+    return None
+
+
 def _parse_dormitory_data(dormitory_list: list) -> tuple[dict, str, str]:
     """
     从 getDormitory 返回的 columnList 解析签到数据.
-    坐标优先取 prop=qddz, 否则取任意带经纬度的列. 接口现在常把坐标放在第一条且不写 prop.
+    坐标优先取 prop=qddz, 否则取任意带经纬度的列; 若接口不再返回坐标, 回退到环境变量或已知校区坐标.
     返回: (位置信息, 宿舍楼名, 房间号)
     """
     location = None
@@ -163,11 +194,13 @@ def _parse_dormitory_data(dormitory_list: list) -> tuple[dict, str, str]:
         building = _column_text(columns[1])
     if room is None and len(columns) > 2:
         room = _column_text(columns[2])
+    if location is None:
+        location = _fallback_coordinates(building)
 
     if not all([location, building, room]):
         missing = []
         if not location:
-            missing.append("经纬度(qddz)")
+            missing.append("经纬度(qddz，可配置 SWU_LATITUDE/SWU_LONGITUDE)")
         if not building:
             missing.append("宿舍楼栋(qsqddd)")
         if not room:
@@ -237,7 +270,7 @@ def _submit_checkin(ctx: CheckinContext, timeout: int) -> int:
                 "isMobileEnabled": False,
                 "isOffset": True,
                 "cityAdCode": "023",
-                "districtAdCode": "500109",
+                "districtAdCode": "500153" if "荣昌" in (ctx.building or "") else "500109",
                 "isArea": True,
                 "tip": "当前在签到范围内",
             },

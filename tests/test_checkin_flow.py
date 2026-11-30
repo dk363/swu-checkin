@@ -8,6 +8,7 @@ from io import StringIO
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import pytest
 import requests
 
 from swu_checkin.cache import CheckinContext
@@ -331,6 +332,44 @@ def test_parse_dormitory_without_qddz_prop() -> None:
     )
     assert location == {"latitude": 29.8, "longitude": 106.4}
     print("[PASS] 宿舍坐标不依赖 prop=qddz")
+
+
+def test_parse_dormitory_without_coordinates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """接口只返回 qsqddd 和 qdbj 时, 可使用环境变量或已知校区坐标兜底."""
+    monkeypatch.delenv("SWU_LATITUDE", raising=False)
+    monkeypatch.delenv("SWU_LONGITUDE", raising=False)
+    monkeypatch.delenv("SWUDK_LATITUDE", raising=False)
+    monkeypatch.delenv("SWUDK_LONGITUDE", raising=False)
+
+    location, building, room = _parse_dormitory_data(
+        [
+            {"prop": "qsqddd", "value": "重庆市荣昌区昌元街道西南大学(荣昌校区)"},
+            {"prop": "qdbj", "value": "800米"},
+        ]
+    )
+    assert location == {"latitude": 29.395969, "longitude": 105.578956}
+    assert building == "重庆市荣昌区昌元街道西南大学(荣昌校区)"
+    assert room == "800米"
+
+    monkeypatch.setenv("SWU_LATITUDE", "29.82")
+    monkeypatch.setenv("SWU_LONGITUDE", "106.43")
+    location, _, _ = _parse_dormitory_data(
+        [
+            {"prop": "qsqddd", "value": "未知校区"},
+            {"prop": "qdbj", "value": "500米"},
+        ]
+    )
+    assert location == {"latitude": 29.82, "longitude": 106.43}
+
+    monkeypatch.delenv("SWU_LATITUDE", raising=False)
+    monkeypatch.delenv("SWU_LONGITUDE", raising=False)
+    with pytest.raises(ValueError, match="SWU_LATITUDE/SWU_LONGITUDE"):
+        _parse_dormitory_data(
+            [
+                {"prop": "qsqddd", "value": "未知校区"},
+                {"prop": "qdbj", "value": "500米"},
+            ]
+        )
 
 
 def test_extract_ticket_stops_at_next_param() -> None:
