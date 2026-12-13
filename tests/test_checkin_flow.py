@@ -381,6 +381,44 @@ def test_extract_ticket_stops_at_next_param() -> None:
     print("[PASS] ticket 在下一个参数处截断")
 
 
+def test_get_token_handles_direct_of_redirect_and_legacy_uaaap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """登录直接重定向回 of.swu.edu.cn 时跳过重复 CAS 回调, 停在 uaaap 时仍兼容旧流程."""
+    state = "a" * 32
+    monkeypatch.setattr(get_info_mod, "recognize_captcha", lambda *args, **kwargs: "1234")
+    monkeypatch.setattr(get_info_mod, "des", lambda u, p, r: ("eu", "ep"))
+
+    class FakeLoginSession:
+        def __init__(self, post_redirect_url: str):
+            self.cookies = _Cookies()
+            self.post_redirect_url = post_redirect_url
+            self.get_urls: list[str] = []
+
+        def get(self, url: str, **kwargs):
+            self.get_urls.append(url)
+            if url == get_info_mod.CAS_LOGIN_ENTRY_URL:
+                return _Response(f"https://uaaap.swu.edu.cn/cas/login?state%3D{state}")
+            if "/UI/Login" in url:
+                return _Response(url, text='<input id="codeRandom" value="rand123" />')
+            if url.startswith(get_info_mod.CAS_CALLBACK_URL):
+                return _Response("https://of.swu.edu.cn/&ticket=ST-final-legacy")
+            if url.startswith(get_info_mod.TOKEN_EXCHANGE_URL):
+                return _Response(url, payload={"data": "jwt-token"})
+            raise AssertionError(f"unexpected GET: {url}")
+
+        def post(self, url: str, **kwargs):
+            return _Response(self.post_redirect_url)
+
+    direct_session = FakeLoginSession("https://of.swu.edu.cn/&ticket=ST-direct-123")
+    assert _get_token("user", "pass", timeout=1, max_login_attempts=1, session=direct_session) == "jwt-token"
+    assert not any(u.startswith(get_info_mod.CAS_CALLBACK_URL) for u in direct_session.get_urls)
+    assert any("token=ST-direct-123" in u for u in direct_session.get_urls)
+
+    legacy_session = FakeLoginSession("https://uaaap.swu.edu.cn/cas/oauth2.0/callbackAuthorize?ticket=ST-1")
+    assert _get_token("user", "pass", timeout=1, max_login_attempts=1, session=legacy_session) == "jwt-token"
+    assert any(u.startswith(get_info_mod.CAS_CALLBACK_URL) for u in legacy_session.get_urls)
+    assert any("token=ST-final-legacy" in u for u in legacy_session.get_urls)
+
+
 if __name__ == "__main__":
     test_ocr_singleton_and_bytes()
     test_beijing_time_across_utc_midnight()

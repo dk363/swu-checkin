@@ -231,6 +231,11 @@ def extract_ticket_from_url(url: str) -> str | None:
     return value or None
 
 
+def _is_of_callback_url(url: str) -> bool:
+    """登录重定向已直接落到 of.swu.edu.cn 时, URL 中的 ticket 可直接换取 token."""
+    return urllib.parse.urlsplit(url).hostname == "of.swu.edu.cn"
+
+
 # ===== 主要登录流程 =====
 def get_token(username: str, password: str, timeout: int = 10, session: requests.Session | None = None) -> str:
     """
@@ -338,33 +343,38 @@ def _get_token(
 
             debug_print(f"回调 URL: {response.url}")
 
-            # 步骤 7: 提取并转换 ticket
+            # 步骤 7: 提取 ticket
             ticket_st = extract_ticket_from_url(response.url)
             if not ticket_st:
                 saw_auth_failure = True
-                safe_print(f"未能从回调 URL 提取 ticket (尝试 {login_attempt}/{max_login_attempts})", ["ticket"])
+                safe_print(f"未能从回调 URL 提取登录凭证 (尝试 {login_attempt}/{max_login_attempts})", [])
                 continue
 
-            ticket_cd = transform_ticket(ticket_st)
+            if _is_of_callback_url(response.url):
+                # 登录跳转已自动完成 OAuth 回调并回到 of.swu.edu.cn, 直接使用该 ticket 换取 token
+                token_st = ticket_st
+            else:
+                # 兼容旧链路: 停留在 uaaap 时需转换 ticket 并手动访问 CAS 回调
+                ticket_cd = transform_ticket(ticket_st)
 
-            # 步骤 8a: 使用转换后的 ticket 访问回调
-            callback_url = f"{CAS_CALLBACK_URL}?code={ticket_cd}@@hxbeat&state={state}"
-            response = login_session.get(callback_url, timeout=timeout)
+                # 步骤 8a: 使用转换后的 ticket 访问回调
+                callback_url = f"{CAS_CALLBACK_URL}?code={ticket_cd}@@hxbeat&state={state}"
+                response = login_session.get(callback_url, timeout=timeout)
 
-            # 步骤 8b: 从最终回调 URL 获取 token ticket
-            token_st = extract_ticket_from_url(response.url)
-            if not token_st:
-                saw_auth_failure = True
-                safe_print(f"未能获取 token ticket (尝试 {login_attempt}/{max_login_attempts})", ["token"])
-                continue
+                # 步骤 8b: 从最终回调 URL 获取 token ticket
+                token_st = extract_ticket_from_url(response.url)
+                if not token_st:
+                    saw_auth_failure = True
+                    safe_print(f"未能获取最终登录凭证 (尝试 {login_attempt}/{max_login_attempts})", [])
+                    continue
 
             # 步骤 8c: 用 token ticket 换取最终 token
             exchange_url = f"{TOKEN_EXCHANGE_URL}?token={token_st}&remember=true"
             token_response = login_session.get(exchange_url, timeout=timeout).json()
 
-            if "data" not in token_response:
+            if not isinstance(token_response, dict) or not token_response.get("data"):
                 saw_auth_failure = True
-                safe_print(f"token 交换失败 (尝试 {login_attempt}/{max_login_attempts})", ["token"])
+                safe_print(f"登录凭证交换失败 (尝试 {login_attempt}/{max_login_attempts})", [])
                 continue
 
             token = token_response["data"]
