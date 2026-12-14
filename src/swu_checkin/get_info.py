@@ -141,20 +141,39 @@ def transform_ticket(ticket: str) -> str:
 
 
 def build_idm_login_url(state: str) -> str:
-    """构建 IDM 登录 URL"""
-    return (
-        f"{IDM_BASE_URL}/UI/Login"
-        f"?realm=/&service=initService"
-        f"&goto=http://idm.swu.edu.cn/am/oauth2/authorize"
-        f"?service=initService&response_type=code"
-        f"&client_id=7c1zokoljl9bbiho6yuo"
-        f"&scope=uid cn userIdCode"
-        f"&redirect_uri=https://uaaap.swu.edu.cn/cas/login"
-        f"?service=https://uaaap.swu.edu.cn/cas/oauth2.0/callbackAuthorize"
-        f"&originalRequestUrl=https://uaaap.swu.edu.cn/cas/oauth2.0/authorize"
-        f"?response_type=code&client_id=cas6"
-        f"&redirect_uri=https://of.swu.edu.cn:443/cas/oauth/callback/SWU_CAS2_FEDERAL"
-        f"&state={state}&scope=simple&federalEnable=true&decision=Allow"
+    """构建 IDM 登录 URL，规范编码嵌套的 OAuth 查询参数."""
+    original_request_url = "https://uaaap.swu.edu.cn/cas/oauth2.0/authorize?" + urllib.parse.urlencode(
+        {
+            "response_type": "code",
+            "client_id": "cas6",
+            "redirect_uri": "https://of.swu.edu.cn:443/cas/oauth/callback/SWU_CAS2_FEDERAL",
+            "state": state,
+            "scope": "simple",
+        }
+    )
+    cas_login_url = "https://uaaap.swu.edu.cn/cas/login?" + urllib.parse.urlencode(
+        {
+            "service": "https://uaaap.swu.edu.cn/cas/oauth2.0/callbackAuthorize",
+            "originalRequestUrl": original_request_url,
+            "federalEnable": "true",
+        }
+    )
+    authorize_url = "http://idm.swu.edu.cn/am/oauth2/authorize?" + urllib.parse.urlencode(
+        {
+            "service": "initService",
+            "response_type": "code",
+            "client_id": "7c1zokoljl9bbiho6yuo",
+            "scope": "uid cn userIdCode",
+            "redirect_uri": cas_login_url,
+            "decision": "Allow",
+        }
+    )
+    return f"{IDM_BASE_URL}/UI/Login?" + urllib.parse.urlencode(
+        {
+            "realm": "/",
+            "service": "initService",
+            "goto": authorize_url,
+        }
     )
 
 
@@ -208,27 +227,65 @@ def recognize_captcha(session: requests.Session, timeout: int = 10, max_attempts
     raise ValueError("验证码识别失败，已达到最大重试次数")
 
 
-def build_login_form_data(username: str, password: str, captcha: str) -> dict:
-    """构建登录表单数据"""
-    return {
+def build_login_form_data(
+    username: str,
+    password: str,
+    captcha: str,
+    html: str = "",
+    goto_value: str | None = None,
+) -> dict:
+    """构建与当前 IDM 页面匹配的登录表单数据."""
+    data = {
         "IDToken1": username,
         "IDToken2": password,
         "IDToken3": "",
         "goto": OAUTH_GOTO_BASE64,
         "gotoOnFail": "",
         "validateCode": captcha,
-        "sunQueryParamsString": "cmVhbG09LyZzZXJ2aWNlPWluaXRTZXJ2aWNlJg==",
+        "SunQueryParamsString": "cmVhbG09LyZzZXJ2aWNlPWluaXRTZXJ2aWNlJg==",
         "encoded": "true",
         "gx_charset": "UTF-8",
     }
+    if html:
+        form = BeautifulSoup(html, "html.parser").find("form", attrs={"name": "Login"})
+        if form:
+            for field in form.find_all("input"):
+                name = field.get("name")
+                if name and name not in {"IDToken1", "IDToken2", "IDToken3", "validateCode"}:
+                    data[name] = str(field.get("value") or "")
+    data.update(
+        {
+            "IDToken1": username,
+            "IDToken2": password,
+            "IDToken3": "",
+            "validateCode": captcha,
+        }
+    )
+    if goto_value is not None:
+        data["goto"] = goto_value
+    return data
 
 
 def extract_ticket_from_url(url: str) -> str | None:
-    """从回调 URL 提取 ticket, 截到下一个查询参数为止."""
-    if not url or "ticket=" not in url:
+    """从回调 URL 提取 ticket, 兼容路径尾部的 &ticket= 并截到下一个参数或锚点."""
+    if not url:
         return None
-    value = urllib.parse.unquote(url).split("ticket=", 1)[1].split("&", 1)[0]
-    return value or None
+    decoded_url = urllib.parse.unquote(url)
+    match = re.search(r"(?:[?&])ticket=([^&#]+)", decoded_url)
+    return match.group(1) if match else None
+
+
+def extract_return_ticket(response: requests.Response) -> str | None:
+    """从最终地址或重定向历史 Location 头中提取业务系统 ticket."""
+    ticket = extract_ticket_from_url(response.url)
+    if ticket:
+        return ticket
+    for redirect in reversed(getattr(response, "history", None) or []):
+        location = redirect.headers.get("Location", "")
+        ticket = extract_ticket_from_url(location)
+        if ticket:
+            return ticket
+    return None
 
 
 def _is_of_callback_url(url: str) -> bool:
@@ -301,7 +358,8 @@ def _get_token(
             # 步骤 2: 访问 IDM 登录页
             idm_login_url = build_idm_login_url(state)
             response = login_session.get(idm_login_url, timeout=timeout)
-            code_random = parse_code_random(response.text)
+            login_page_html = response.text
+            code_random = parse_code_random(login_page_html)
             debug_print(f"random: {code_random}")
 
             if not code_random:
@@ -322,7 +380,7 @@ def _get_token(
                 continue
 
             # 步骤 5: 提交登录表单
-            form_data = build_login_form_data(encrypted_username, encrypted_password, captcha)
+            form_data = build_login_form_data(encrypted_username, encrypted_password, captcha, html=login_page_html)
             response = login_session.post(f"{IDM_BASE_URL}/UI/Login", data=form_data, timeout=timeout)
 
             # 仍停在登录页且是明确的验证码错误时才整页重试, 身份选择页继续往下走
@@ -337,14 +395,14 @@ def _get_token(
                 login_session,
                 response,
                 login_url=f"{IDM_BASE_URL}/UI/Login",
-                goto_value=OAUTH_GOTO_BASE64,
+                goto_value=form_data.get("goto", OAUTH_GOTO_BASE64),
                 timeout=timeout,
             )
 
             debug_print(f"回调 URL: {response.url}")
 
             # 步骤 7: 提取 ticket
-            ticket_st = extract_ticket_from_url(response.url)
+            ticket_st = extract_return_ticket(response)
             if not ticket_st:
                 saw_auth_failure = True
                 safe_print(f"未能从回调 URL 提取登录凭证 (尝试 {login_attempt}/{max_login_attempts})", [])
@@ -362,7 +420,7 @@ def _get_token(
                 response = login_session.get(callback_url, timeout=timeout)
 
                 # 步骤 8b: 从最终回调 URL 获取 token ticket
-                token_st = extract_ticket_from_url(response.url)
+                token_st = extract_return_ticket(response)
                 if not token_st:
                     saw_auth_failure = True
                     safe_print(f"未能获取最终登录凭证 (尝试 {login_attempt}/{max_login_attempts})", [])

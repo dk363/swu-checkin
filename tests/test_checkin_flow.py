@@ -25,6 +25,9 @@ from swu_checkin.check_in import (
 from swu_checkin.get_info import (
     _get_ocr,
     _get_token,
+    build_idm_login_url,
+    build_login_form_data,
+    extract_return_ticket,
     extract_ticket_from_url,
     is_captcha_error_response,
     recognize_captcha,
@@ -417,6 +420,61 @@ def test_get_token_handles_direct_of_redirect_and_legacy_uaaap(monkeypatch: pyte
     assert _get_token("user", "pass", timeout=1, max_login_attempts=1, session=legacy_session) == "jwt-token"
     assert any(u.startswith(get_info_mod.CAS_CALLBACK_URL) for u in legacy_session.get_urls)
     assert any("token=ST-final-legacy" in u for u in legacy_session.get_urls)
+
+
+def test_timeout_defaults_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """默认超时为 30 秒，支持通过 SWU_TIMEOUT / SWUDK_TIMEOUT 环境变量覆盖."""
+    seen_timeouts: list[int] = []
+
+    def fake_get_token(username, password, timeout, session=None):
+        seen_timeouts.append(timeout)
+        return ""
+
+    monkeypatch.setattr(check_in_mod, "get_token", fake_get_token)
+    monkeypatch.delenv("SWU_TIMEOUT", raising=False)
+    monkeypatch.delenv("SWUDK_TIMEOUT", raising=False)
+
+    assert check_in("user", "pass") == 3
+    assert seen_timeouts == [30]
+
+    monkeypatch.setenv("SWU_TIMEOUT", "45")
+    assert check_in_with_retry("user", "pass", max_attempts=1) == 3
+    assert seen_timeouts == [30, 45]
+
+    monkeypatch.delenv("SWU_TIMEOUT", raising=False)
+    monkeypatch.setenv("SWUDK_TIMEOUT", "25")
+    assert check_in("user", "pass") == 3
+    assert seen_timeouts == [30, 45, 25]
+
+
+def test_upstream_auth_helpers() -> None:
+    """规范编码登录 URL、动态解析登录表单隐藏字段、从重定向历史提取 ticket."""
+    login_url = build_idm_login_url("deadbeef" * 4)
+    assert login_url.startswith("https://idm.swu.edu.cn/am/UI/Login?")
+    assert "goto=http%3A%2F%2Fidm.swu.edu.cn%2Fam%2Foauth2%2Fauthorize" in login_url
+
+    html = (
+        '<form name="Login">'
+        '<input type="hidden" name="goto" value="live-goto" />'
+        '<input type="hidden" name="SunQueryParamsString" value="live-query" />'
+        '<input type="hidden" name="extraField" value="extra-val" />'
+        '<input type="text" name="IDToken1" value="stale" />'
+        "</form>"
+    )
+    form = build_login_form_data("enc-u", "enc-p", "ab12", html=html)
+    assert form["IDToken1"] == "enc-u"
+    assert form["IDToken2"] == "enc-p"
+    assert form["validateCode"] == "ab12"
+    assert form["goto"] == "live-goto"
+    assert form["SunQueryParamsString"] == "live-query"
+    assert form["extraField"] == "extra-val"
+
+    assert extract_ticket_from_url("https://of.swu.edu.cn/&ticket=ST-123#hash") == "ST-123"
+    resp = SimpleNamespace(
+        url="https://of.swu.edu.cn/",
+        history=[SimpleNamespace(headers={"Location": "https://of.swu.edu.cn/gateway/resolve?next=%2F&ticket=ST-456"})],
+    )
+    assert extract_return_ticket(resp) == "ST-456"
 
 
 if __name__ == "__main__":

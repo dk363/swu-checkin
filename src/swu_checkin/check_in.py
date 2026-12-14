@@ -24,6 +24,7 @@ STATUS_MESSAGES = {
 # 终态不重试: 成功 / 已签到 / 请假 / 登录失败
 # 登录失败已在 get_token 内重试. 外层只重试任务未生成和网络异常
 RETRYABLE_STATUS = {0, 4}
+DEFAULT_TIMEOUT = 30
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_RETRY_DELAY = 8
 
@@ -310,7 +311,7 @@ def _submit_checkin(ctx: CheckinContext, timeout: int) -> int:
 def check_in(
     username: str | None = None,
     password: str | None = None,
-    timeout: int = 10,
+    timeout: int | None = None,
 ) -> int:
     """
     执行一次宿舍签到。
@@ -318,7 +319,7 @@ def check_in(
     参数:
         username: 校园网账号 (学号)。如果为 None，优先从环境变量 SWU_USERNAME 读取，其次 SWUDK_USERNAME
         password: 校园网密码。如果为 None，优先从环境变量 SWU_PASSWORD 读取，其次 SWUDK_PASSWORD
-        timeout: 请求超时时间 (秒)，默认 10 秒
+        timeout: 请求超时时间 (秒)，默认读取 SWU_TIMEOUT / SWUDK_TIMEOUT，未配置时为 30 秒
 
     返回值:
         0: 今日无签到记录
@@ -330,6 +331,7 @@ def check_in(
     """
     account_username = username or os.getenv("SWU_USERNAME") or os.getenv("SWUDK_USERNAME")
     account_password = password or os.getenv("SWU_PASSWORD") or os.getenv("SWUDK_PASSWORD")
+    request_timeout = timeout or _env_int(["SWU_TIMEOUT", "SWUDK_TIMEOUT"], DEFAULT_TIMEOUT)
 
     if not account_username or not account_password:
         print("错误: 未提供账号或密码，且环境变量中未配置 SWU_USERNAME / SWU_PASSWORD")
@@ -340,16 +342,16 @@ def check_in(
         ctx = CheckinContext()
 
         # 步骤1: 登录获取 token（只调用一次）
-        ctx.token = get_token(account_username, account_password, timeout, session=ctx.session)
+        ctx.token = get_token(account_username, account_password, request_timeout, session=ctx.session)
         if not ctx.token:
             return 3
 
         # 步骤2: 检查请假状态（只调用一次）
-        if _check_vacation_enabled(ctx, timeout):
+        if _check_vacation_enabled(ctx, request_timeout):
             return 5
 
         # 步骤3: 获取今日签到任务（只调用一次，存入上下文）
-        ctx.transition = get_transition_today(ctx.token, timeout, session=ctx.session)
+        ctx.transition = get_transition_today(ctx.token, request_timeout, session=ctx.session)
         if not ctx.transition:
             return 0
 
@@ -358,7 +360,7 @@ def check_in(
             return 2
 
         # 步骤5: 执行签到（使用上下文中已缓存的数据）
-        result = _submit_checkin(ctx, timeout)
+        result = _submit_checkin(ctx, request_timeout)
         return result
 
     except (KeyboardInterrupt, SystemExit):
@@ -374,7 +376,7 @@ def check_in(
 def check_in_with_retry(
     username: str | None = None,
     password: str | None = None,
-    timeout: int = 10,
+    timeout: int | None = None,
     max_attempts: int | None = None,
     retry_delay: int | None = None,
 ) -> int:
@@ -385,6 +387,7 @@ def check_in_with_retry(
     外层重试状态 0 (任务未生成) 和状态 4 (网络或提交失败).
 
     可通过环境变量覆盖:
+        SWU_TIMEOUT / SWUDK_TIMEOUT            单次请求超时秒数, 默认 30
         SWU_MAX_ATTEMPTS / SWUDK_MAX_ATTEMPTS  总尝试次数, 默认 3
         SWU_RETRY_DELAY / SWUDK_RETRY_DELAY    首次重试等待秒数, 之后指数退避, 默认 8
     """
@@ -395,12 +398,13 @@ def check_in_with_retry(
         print("错误: 未提供账号或密码，且环境变量中未配置 SWU_USERNAME / SWU_PASSWORD")
         return 3
 
+    request_timeout = timeout or _env_int(["SWU_TIMEOUT", "SWUDK_TIMEOUT"], DEFAULT_TIMEOUT)
     attempts = max_attempts or _env_int(["SWU_MAX_ATTEMPTS", "SWUDK_MAX_ATTEMPTS"], DEFAULT_MAX_ATTEMPTS)
     delay = retry_delay or _env_int(["SWU_RETRY_DELAY", "SWUDK_RETRY_DELAY"], DEFAULT_RETRY_DELAY)
     last_result = 4
 
     for attempt in range(1, attempts + 1):
-        last_result = check_in(account_username, account_password, timeout)
+        last_result = check_in(account_username, account_password, request_timeout)
         if last_result not in RETRYABLE_STATUS or attempt >= attempts:
             return last_result
 
@@ -415,7 +419,7 @@ def check_in_with_retry(
 def main() -> int:
     username = os.getenv("SWU_USERNAME") or os.getenv("SWUDK_USERNAME") or input("校园网账号: ").strip()
     password = os.getenv("SWU_PASSWORD") or os.getenv("SWUDK_PASSWORD") or getpass("校园网密码: ")
-    result = check_in_with_retry(username, password, 10)
+    result = check_in_with_retry(username, password)
     print(f"[{result}] {STATUS_MESSAGES.get(result, '未知状态')}")
     return 0 if result in {1, 2} else 1
 
